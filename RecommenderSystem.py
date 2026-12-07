@@ -18,7 +18,7 @@ class Gallery:
 
 PROJ_DIM = 64
 N_CANDIDATES = 600
-GRAPH_K = 100
+GRAPH_K = 500
 MAX_EXPANSIONS = 300
 GUIDE = 3.0
 SEED = 12345
@@ -140,9 +140,15 @@ class RecommenderSystem:
         path = self._find_path(a, b)
         return [self._prompt(self.uuids[i]) for i in path]
 
+    def _exact_neighbors(self, i, k):
+        """Els k veins mes semblants, calculant la similitud amb totes les imatges."""
+        qv = self.full[i]
+        sims = [(sum(map(mul, qv, v)), j) for j, v in enumerate(self.full) if j != i]
+        return heapq.nlargest(k, sims)
+
     def _find_path(self, a, b):
-        near_a = self._neighbors(a, self.graph_k)
-        near_b = self._neighbors(b, self.graph_k)
+        near_a = self._exact_neighbors(a, self.graph_k)
+        near_b = self._exact_neighbors(b, self.graph_k)
         sim_a = {j: s for s, j in near_a}
         sim_b = {j: s for s, j in near_b}
 
