@@ -7,6 +7,27 @@ class SearchMetadata:
             self._dataset = image_data
         else:
             self._dataset = {}
+        self._prompt_index = None   # [(uuid, prompt en minúscules)], es construeix una sola vegada
+        self._prompt_index_len = -1
+        self._build_prompt_index()
+
+    # ------------------------------------------------------------ índex de prompts
+    def _build_prompt_index(self):
+        getter = getattr(self._image_data, 'get_prompt', None)
+        index = []
+        for uid, record in self._dataset.items():
+            value = None
+            if getter is not None:
+                value = getter(uid)
+            elif isinstance(record, dict) and 'metadata' in record:
+                for k, v in record['metadata'].items():
+                    if k.lower().replace(' ', '_') == 'prompt':
+                        value = v
+                        break
+            if value is not None:
+                index.append((uid, str(value).lower()))
+        self._prompt_index = index
+        self._prompt_index_len = len(self._dataset)
 
     def _filter_by_key(self, field_name: str, substring: str) -> list:
         results = []
@@ -29,7 +50,10 @@ class SearchMetadata:
         return results
 
     def prompt(self, sub: str) -> list:
-        return self._filter_by_key('prompt', sub)
+        if self._prompt_index_len != len(self._dataset):   # s'han afegit/esborrat imatges
+            self._build_prompt_index()
+        s = str(sub).lower()
+        return [uid for uid, text in self._prompt_index if s in text]
 
     def model(self, sub: str) -> list:
         return self._filter_by_key('model', sub)
