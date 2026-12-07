@@ -40,6 +40,9 @@ class RecommenderSystem:
                 self.vectors[str(uuid)] = emb
         del raw
         self.graph_k = GRAPH_K
+        self.path_mode = "hops"
+        self.weighted_cap = 400
+        self.capped = False
         self._ready = False
         self._prompt_cache = {}
         self._stems = None
@@ -137,7 +140,10 @@ class RecommenderSystem:
             return []
         if a == b:
             return [self._prompt(self.uuids[a])]
-        path = self._find_path(a, b)
+        if self.path_mode == "hops":
+            path = self._find_path(a, b)
+        else:
+            path = self._weighted_path(a, b, self.path_mode == "angle")
         return [self._prompt(self.uuids[i]) for i in path]
 
     def _exact_neighbors(self, i, k):
@@ -196,6 +202,62 @@ class RecommenderSystem:
                     if to_b > closest_sim:
                         closest, closest_sim = v, to_b
                     heapq.heappush(heap, (nd + GUIDE * (1 - to_b), v))
+
+        end = b if b in parent else closest
+        path = []
+        while end is not None:
+            path.append(end)
+            end = parent[end]
+        path.reverse()
+        if path[-1] != b:
+            path.append(b)
+        return path
+
+    def _weighted_path(self, a, b, angle=False):
+        """Cami de cost minim: cada aresta costa 1 - similitud (o l'angle)."""
+        def cost(s):
+            return math.acos(max(-1.0, min(1.0, s))) if angle else 1.0 - s
+
+        into_b = {j: s for s, j in self._exact_neighbors(b, self.graph_k)}
+        dist = {a: 0.0}
+        parent = {a: None}
+        heap = [(0.0, a)]
+        done = set()
+        closest, closest_sim = a, -2.0
+        expansions = 0
+        self.capped = False
+
+        while heap:
+            d, u = heapq.heappop(heap)
+            if u in done:
+                continue
+            if u == b:
+                break
+            if expansions >= self.weighted_cap:
+                self.capped = True
+                break
+            done.add(u)
+            expansions += 1
+
+            s = into_b.get(u)
+            if s is not None and d + cost(s) < dist.get(b, float("inf")):
+                dist[b] = d + cost(s)
+                parent[b] = u
+                heapq.heappush(heap, (dist[b], b))
+
+            if u == a:
+                near = self._exact_neighbors(a, self.graph_k)
+            else:
+                near = self._neighbors(u, self.graph_k)
+            for s, v in near:
+                nd = d + cost(s)
+                if nd < dist.get(v, float("inf")):
+                    dist[v] = nd
+                    parent[v] = u
+                    heapq.heappush(heap, (nd, v))
+                    to_b = sum(map(mul, self.full[v], self.full[b]))
+                    if to_b > closest_sim:
+                        closest, closest_sim = v, to_b
 
         end = b if b in parent else closest
         path = []
