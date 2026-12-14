@@ -3,10 +3,13 @@ import json
 import math
 import os
 import random
-import re
 from array import array
 from datetime import datetime
 from operator import mul
+from time import monotonic
+
+# Temps màxim dedicat a preparar les consultes de la fase 2.
+PRECOMPUTE_SECONDS = 420.0
 
 
 class Gallery:
@@ -32,8 +35,6 @@ class RecommenderSystem:
         self.image_data = image_data
         self.image_id = image_id
         self.vectors = {}
-        self._text_vectors = {}
-        self._json_prompts = {}
         with open(vectors_path, encoding="utf-8") as f:
             raw = json.load(f)
         raw = raw.get("vectors", raw)
@@ -41,10 +42,6 @@ class RecommenderSystem:
             emb = entry.get("image_embedding") if isinstance(entry, dict) else None
             if emb:
                 self.vectors[str(uuid)] = emb
-                if entry.get("text_embedding"):
-                    self._text_vectors[str(uuid)] = entry["text_embedding"]
-                if isinstance(entry.get("prompt"), str):
-                    self._json_prompts[str(uuid)] = entry["prompt"]
         del raw
         self.graph_k = GRAPH_K
         self.path_mode = "hops"
@@ -74,16 +71,15 @@ class RecommenderSystem:
                 for _ in range(PROJ_DIM)]
         self.red = [array("f", [sum(map(mul, v, row)) for row in proj]) for v in self.full]
         self._neighbor_cache = {}
-        # Índex textual per a les transicions (no afecta la fase 2).
-        self.text = []
-        for i, u in enumerate(self.uuids):
-            v = self._text_vectors.get(u)
-            norm = math.sqrt(sum(x*x for x in v)) if v else 0
-            self.text.append(array("f", (x/norm for x in v)) if norm else None)
-        self.prompts = [self._prompt(u) for u in self.uuids]
-        self.tokens = [self._tokens(s) for s in self.prompts]
-        self._aliases = {str(uid): self.index[stem] for stem, uid in self._stem_map().items() if stem in self.index}
         self._ready = True
+
+        # Preparem les consultes top-10 amb el mateix algorisme original.
+        # Si s'esgota el pressupost, la resta es calcula sota demanda.
+        deadline = monotonic() + PRECOMPUTE_SECONDS
+        for i in range(len(self.uuids)):
+            if monotonic() >= deadline:
+                break
+            self._neighbors(i, 10)
 
     @staticmethod
     def cosine_similarity(vec_a, vec_b):
@@ -110,7 +106,7 @@ class RecommenderSystem:
         if not self._ready:
             self.preprocess()
         gallery = Gallery()
-        i = self.index.get(str(query_uuid), self._aliases.get(str(query_uuid)))
+        i = self.index.get(str(query_uuid))
         if i is None:
             return gallery
         gallery.images = [self.uuids[j] for _, j in self._neighbors(i, k)]
@@ -144,77 +140,143 @@ class RecommenderSystem:
                 if r:
                     p = r if isinstance(r, str) else str(r)
                     break
-        p = p or self._json_prompts.get(uuid, "")
         self._prompt_cache[uuid] = p
         return p
-
-    STOP_WORDS = frozenset("a an the of in on at to for with and or is are by from as it its this that into very".split())
-
-    def _tokens(self, prompt):
-        return frozenset(w for w in re.findall(r"[^\W_]+", prompt.lower())
-                         if len(w) > 2 and w not in self.STOP_WORDS and not w.isdigit())
-
-    @staticmethod
-    def _jaccard(a, b):
-        return len(a & b) / len(a | b) if a or b else 0.0
-
-    def _semantic(self, i, j):
-        visual = sum(map(mul, self.full[i], self.full[j]))
-        a, b = self.text[i], self.text[j]
-        if a is not None and b is not None and len(a) == len(b):
-            return 0.35 * visual + 0.65 * sum(map(mul, a, b))
-        return visual
 
     def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
         if not self._ready:
             self.preprocess()
-        a = self.index.get(str(uuid_1), self._aliases.get(str(uuid_1)))
-        b = self.index.get(str(uuid_2), self._aliases.get(str(uuid_2)))
+        a = self.index.get(str(uuid_1))
+        b = self.index.get(str(uuid_2))
         if a is None or b is None:
             return []
         if a == b:
-            return [self.prompts[a]]
+            return [self._prompt(self.uuids[a])]
+        if self.path_mode == "hops":
+            path = self._find_path(a, b)
+        else:
+            path = self._weighted_path(a, b, self.path_mode == "angle")
+        return [self._prompt(self.uuids[i]) for i in path]
 
-        # Classifiquem els candidats segons la seva proximitat als extrems.
-        # Cada candidat només pot pertànyer a una capa: no repetim nodes.
-        similarity = self._semantic(a, b)
-        steps = 2 if similarity > 0.8 else (3 if similarity > 0.55 else 4)
-        layers = [[] for _ in range(steps)]
-        for i in range(len(self.uuids)):
-            if i in (a, b) or not self.prompts[i] or self.prompts[i] in (self.prompts[a], self.prompts[b]):
-                continue
-            sa = self._semantic(a, i)
-            sb = self._semantic(b, i)
-            ja = self._jaccard(self.tokens[a], self.tokens[i])
-            jb = self._jaccard(self.tokens[b], self.tokens[i])
-            sa = 0.8 * sa + 0.2 * ja
-            sb = 0.8 * sb + 0.2 * jb
-            # Diferència de similitud: indica si el candidat és més proper a A o B.
-            progress = max(0.0, min(0.999999, 0.5 + (sb - sa) / (2 * max(0.15, 1 - similarity))))
-            layer = int(progress * steps)
-            target = (layer + 1) / (steps + 1)
-            score = (1-target)*sa + target*sb - 0.2*abs(progress-target)
-            layers[layer].append((score, i))
+    def _exact_neighbors(self, i, k):
+        """Els k veins mes semblants, calculant la similitud amb totes les imatges."""
+        qv = self.full[i]
+        sims = [(sum(map(mul, qv, v)), j) for j, v in enumerate(self.full) if j != i]
+        return heapq.nlargest(k, sims)
 
-        # Programació dinàmica sobre un graf per capes reduït.
-        states = {a: (0.0, [a])}
-        for layer in layers:
-            candidates = heapq.nlargest(24, layer)
-            if not candidates:
+    def _find_path(self, a, b):
+        near_a = self._exact_neighbors(a, self.graph_k)
+        near_b = self._exact_neighbors(b, self.graph_k)
+        sim_a = {j: s for s, j in near_a}
+        sim_b = {j: s for s, j in near_b}
+
+        if b in sim_a or a in sim_b:
+            return [a, b]
+
+        common = [j for j in sim_a if j in sim_b]
+        if common:
+            best = max(common, key=lambda j: sim_a[j] + sim_b[j])
+            return [a, best, b]
+
+        return self._dijkstra(a, b, sim_b)
+
+    def _dijkstra(self, a, b, sim_b):
+        dist = {a: 0.0}
+        parent = {a: None}
+        heap = [(0.0, a)]
+        done = set()
+        closest = a
+        closest_sim = -2.0
+        expansions = 0
+
+        while heap and expansions < MAX_EXPANSIONS:
+            _, u = heapq.heappop(heap)
+            if u in done:
                 continue
-            next_states = {}
-            for relevance, i in candidates:
-                best = None
-                for j, (cost, path) in states.items():
-                    if any(self.prompts[i] == self.prompts[x] for x in path):
-                        continue
-                    edge = 0.75*self._semantic(j, i) + 0.25*self._jaccard(self.tokens[j], self.tokens[i])
-                    value = cost + edge + 0.3*relevance
-                    if best is None or value > best[0]:
-                        best = (value, path + [i])
-                if best is not None:
-                    next_states[i] = best
-            if next_states:
-                states = next_states
-        _, path = max(states.values(), key=lambda state: state[0] + 0.75*self._semantic(state[1][-1], b) + 0.25*self._jaccard(self.tokens[state[1][-1]], self.tokens[b]))
-        return [self.prompts[i] for i in path + [b]]
+            if u == b:
+                break
+            done.add(u)
+            expansions += 1
+            d = dist[u]
+
+            s = sim_b.get(u)
+            if s is not None and d + 1 - s < dist.get(b, float("inf")):
+                dist[b] = d + 1 - s
+                parent[b] = u
+                heapq.heappush(heap, (dist[b], b))
+
+            for s, v in self._neighbors(u, self.graph_k):
+                nd = d + 1 - s
+                if nd < dist.get(v, float("inf")):
+                    dist[v] = nd
+                    parent[v] = u
+                    to_b = sum(map(mul, self.full[v], self.full[b]))
+                    if to_b > closest_sim:
+                        closest, closest_sim = v, to_b
+                    heapq.heappush(heap, (nd + GUIDE * (1 - to_b), v))
+
+        end = b if b in parent else closest
+        path = []
+        while end is not None:
+            path.append(end)
+            end = parent[end]
+        path.reverse()
+        if path[-1] != b:
+            path.append(b)
+        return path
+
+    def _weighted_path(self, a, b, angle=False):
+        """Cami de cost minim: cada aresta costa 1 - similitud (o l'angle)."""
+        def cost(s):
+            return math.acos(max(-1.0, min(1.0, s))) if angle else 1.0 - s
+
+        into_b = {j: s for s, j in self._exact_neighbors(b, self.graph_k)}
+        dist = {a: 0.0}
+        parent = {a: None}
+        heap = [(0.0, a)]
+        done = set()
+        closest, closest_sim = a, -2.0
+        expansions = 0
+        self.capped = False
+
+        while heap:
+            d, u = heapq.heappop(heap)
+            if u in done:
+                continue
+            if u == b:
+                break
+            if expansions >= self.weighted_cap:
+                self.capped = True
+                break
+            done.add(u)
+            expansions += 1
+
+            s = into_b.get(u)
+            if s is not None and d + cost(s) < dist.get(b, float("inf")):
+                dist[b] = d + cost(s)
+                parent[b] = u
+                heapq.heappush(heap, (dist[b], b))
+
+            if u == a:
+                near = self._exact_neighbors(a, self.graph_k)
+            else:
+                near = self._neighbors(u, self.graph_k)
+            for s, v in near:
+                nd = d + cost(s)
+                if nd < dist.get(v, float("inf")):
+                    dist[v] = nd
+                    parent[v] = u
+                    heapq.heappush(heap, (nd, v))
+                    to_b = sum(map(mul, self.full[v], self.full[b]))
+                    if to_b > closest_sim:
+                        closest, closest_sim = v, to_b
+
+        end = b if b in parent else closest
+        path = []
+        while end is not None:
+            path.append(end)
+            end = parent[end]
+        path.reverse()
+        if path[-1] != b:
+            path.append(b)
+        return path
