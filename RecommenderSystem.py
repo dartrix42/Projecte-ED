@@ -6,6 +6,10 @@ import random
 from array import array
 from datetime import datetime
 from operator import mul
+from time import monotonic
+
+# Temps màxim dedicat a preparar les consultes de la fase 2.
+PRECOMPUTE_SECONDS = 420.0
 
 
 class Gallery:
@@ -65,9 +69,20 @@ class RecommenderSystem:
         rng = random.Random(SEED)
         proj = [array("f", [rng.gauss(0.0, 1.0) for _ in range(self.dim)])
                 for _ in range(PROJ_DIM)]
-        self.red = [array("f", [sum(map(mul, v, row)) for row in proj]) for v in self.full]
+        self.red = [tuple(array("f", [sum(map(mul, v, row)) for row in proj])) for v in self.full]
+        # Conservem els mateixos valors float32, però evitem conversions en cada producte.
+        self.full = [tuple(v) for v in self.full]
+        self._exact_cache = {}
         self._neighbor_cache = {}
         self._ready = True
+
+        # Preparem les consultes top-10 amb el mateix algorisme original.
+        # Si s'esgota el pressupost, la resta es calcula sota demanda.
+        deadline = monotonic() + PRECOMPUTE_SECONDS
+        for i in range(len(self.uuids)):
+            if monotonic() >= deadline:
+                break
+            self._neighbors(i, 10)
 
     @staticmethod
     def cosine_similarity(vec_a, vec_b):
@@ -149,8 +164,14 @@ class RecommenderSystem:
     def _exact_neighbors(self, i, k):
         """Els k veins mes semblants, calculant la similitud amb totes les imatges."""
         qv = self.full[i]
-        sims = [(sum(map(mul, qv, v)), j) for j, v in enumerate(self.full) if j != i]
-        return heapq.nlargest(k, sims)
+        scores = self._exact_cache.get(i)
+        if scores is None:
+            scores = [sum(map(mul, qv, v)) for v in self.full]
+            # Memòria cau limitada a vuit vectors de similituds.
+            if len(self._exact_cache) >= 8:
+                self._exact_cache.pop(next(iter(self._exact_cache)))
+            self._exact_cache[i] = scores
+        return heapq.nlargest(k, ((s, j) for j, s in enumerate(scores) if j != i))
 
     def _find_path(self, a, b):
         near_a = self._exact_neighbors(a, self.graph_k)
@@ -214,11 +235,13 @@ class RecommenderSystem:
         return path
 
     def _weighted_path(self, a, b, angle=False):
-        """Cami de cost minim. Cost de cada aresta: 1 - similitud, o l'angle (amb A*)."""
+        """Cerca ponderada amb heurística angular opcional."""
         def cost(s):
             return math.acos(max(-1.0, min(1.0, s))) if angle else 1.0 - s
 
         into_b = {j: s for s, j in self._exact_neighbors(b, self.graph_k)}
+        target_scores = self._exact_cache[b]
+        target_costs = {}
         dist = {a: 0.0}
         parent = {a: None}
         heap = [(0.0, a)]
@@ -255,10 +278,15 @@ class RecommenderSystem:
                 if nd < dist.get(v, float("inf")):
                     dist[v] = nd
                     parent[v] = u
-                    to_b = sum(map(mul, self.full[v], self.full[b]))
+                    to_b = target_scores[v]
                     if to_b > closest_sim:
                         closest, closest_sim = v, to_b
-                    guide = cost(to_b) if angle else 0.0
+                    guide = 0.0
+                    if angle:
+                        guide = target_costs.get(v)
+                        if guide is None:
+                            guide = cost(to_b)
+                            target_costs[v] = guide
                     heapq.heappush(heap, (nd + guide, v))
 
         end = b if b in parent else closest
