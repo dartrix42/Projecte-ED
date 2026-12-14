@@ -6,10 +6,6 @@ import random
 from array import array
 from datetime import datetime
 from operator import mul
-from time import monotonic
-
-# Temps màxim dedicat a preparar les consultes de la fase 2.
-PRECOMPUTE_SECONDS = 420.0
 
 
 class Gallery:
@@ -44,7 +40,7 @@ class RecommenderSystem:
                 self.vectors[str(uuid)] = emb
         del raw
         self.graph_k = GRAPH_K
-        self.path_mode = "hops"
+        self.path_mode = "angle"
         self.weighted_cap = 400
         self.capped = False
         self._ready = False
@@ -72,14 +68,6 @@ class RecommenderSystem:
         self.red = [array("f", [sum(map(mul, v, row)) for row in proj]) for v in self.full]
         self._neighbor_cache = {}
         self._ready = True
-
-        # Preparem les consultes top-10 amb el mateix algorisme original.
-        # Si s'esgota el pressupost, la resta es calcula sota demanda.
-        deadline = monotonic() + PRECOMPUTE_SECONDS
-        for i in range(len(self.uuids)):
-            if monotonic() >= deadline:
-                break
-            self._neighbors(i, 10)
 
     @staticmethod
     def cosine_similarity(vec_a, vec_b):
@@ -226,7 +214,7 @@ class RecommenderSystem:
         return path
 
     def _weighted_path(self, a, b, angle=False):
-        """Cami de cost minim: cada aresta costa 1 - similitud (o l'angle)."""
+        """Cami de cost minim. Cost de cada aresta: 1 - similitud, o l'angle (amb A*)."""
         def cost(s):
             return math.acos(max(-1.0, min(1.0, s))) if angle else 1.0 - s
 
@@ -240,7 +228,7 @@ class RecommenderSystem:
         self.capped = False
 
         while heap:
-            d, u = heapq.heappop(heap)
+            _, u = heapq.heappop(heap)
             if u in done:
                 continue
             if u == b:
@@ -250,6 +238,7 @@ class RecommenderSystem:
                 break
             done.add(u)
             expansions += 1
+            d = dist[u]
 
             s = into_b.get(u)
             if s is not None and d + cost(s) < dist.get(b, float("inf")):
@@ -266,10 +255,11 @@ class RecommenderSystem:
                 if nd < dist.get(v, float("inf")):
                     dist[v] = nd
                     parent[v] = u
-                    heapq.heappush(heap, (nd, v))
                     to_b = sum(map(mul, self.full[v], self.full[b]))
                     if to_b > closest_sim:
                         closest, closest_sim = v, to_b
+                    guide = cost(to_b) if angle else 0.0
+                    heapq.heappush(heap, (nd + guide, v))
 
         end = b if b in parent else closest
         path = []
