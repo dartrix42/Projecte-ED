@@ -1,11 +1,10 @@
-import heapq
 import json
-import math
 import os
-import random
-from array import array
+import re
+import math
 from datetime import datetime
-from operator import mul
+
+import numpy as np
 
 
 class Gallery:
@@ -16,255 +15,112 @@ class Gallery:
         self.images = []
 
 
-PROJ_DIM = 64
-N_CANDIDATES = 600
-GRAPH_K = 500
-MAX_EXPANSIONS = 300
-GUIDE = 3.0
-SEED = 12345
-
-
 class RecommenderSystem:
+    CACHE_K = 100
+    BLOCK = 128
+    CANDIDATES = 48
+    STOP_WORDS = frozenset("a an the of in on at to for with and or is are by from as it its this that into very".split())
 
     def __init__(self, vectors_path: str, image_data=None, image_id=None):
         self.vectors_path = vectors_path
         self.image_data = image_data
         self.image_id = image_id
         self.vectors = {}
+        self._text_vectors = {}
+        self._json_prompts = {}
         with open(vectors_path, encoding="utf-8") as f:
             raw = json.load(f)
-        raw = raw.get("vectors", raw)
-        for uuid, entry in raw.items():
-            emb = entry.get("image_embedding") if isinstance(entry, dict) else None
-            if emb:
-                self.vectors[str(uuid)] = emb
-        del raw
-        self.graph_k = GRAPH_K
-        self.path_mode = "hops"
-        self.weighted_cap = 400
-        self.capped = False
+        for key, entry in raw.get("vectors", raw).items():
+            if not isinstance(entry, dict) or not entry.get("image_embedding"):
+                continue
+            key = str(key)
+            self.vectors[key] = entry["image_embedding"]
+            if entry.get("text_embedding"):
+                self._text_vectors[key] = entry["text_embedding"]
+            if isinstance(entry.get("prompt"), str):
+                self._json_prompts[key] = entry["prompt"]
         self._ready = False
         self._prompt_cache = {}
-        self._stems = None
-        self._neighbor_cache = {}
+        self._aliases = {}
+        self._metadata_keys = {}
+        self._transition_cache = {}
 
-    def preprocess(self):
-        self.uuids = list(self.vectors.keys())
-        self.index = {u: i for i, u in enumerate(self.uuids)}
-        self.dim = len(self.vectors[self.uuids[0]]) if self.uuids else 0
-
-        self.full = []
-        for u in self.uuids:
-            v = self.vectors[u]
-            norm = sum(x * x for x in v) ** 0.5
-            if len(v) != self.dim or not norm:
-                self.full.append(array("f", [0.0] * self.dim))
-            else:
-                self.full.append(array("f", [x / norm for x in v]))
-
-        rng = random.Random(SEED)
-        proj = [array("f", [rng.gauss(0.0, 1.0) for _ in range(self.dim)])
-                for _ in range(PROJ_DIM)]
-        self.red = [array("f", [sum(map(mul, v, row)) for row in proj]) for v in self.full]
-        self._neighbor_cache = {}
-        self._ready = True
+    @staticmethod
+    def _stem(value):
+        return os.path.splitext(os.path.basename(str(value).replace('\\', '/')))[0]
 
     @staticmethod
     def cosine_similarity(vec_a, vec_b):
         dot = sum(a * b for a, b in zip(vec_a, vec_b))
-        norm_a = sum(a * a for a in vec_a) ** 0.5
-        norm_b = sum(b * b for b in vec_b) ** 0.5
+        norm_a = math.sqrt(sum(a * a for a in vec_a))
+        norm_b = math.sqrt(sum(b * b for b in vec_b))
         return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
 
-    def _neighbors(self, i, k):
-        """Els k veins mes semblants a la imatge i: llista de (similitud, index)."""
-        key = (i, k)
-        if key in self._neighbor_cache:
-            return self._neighbor_cache[key]
-        q = self.red[i]
-        scores = [sum(map(mul, q, r)) for r in self.red]
-        cand = heapq.nlargest(max(N_CANDIDATES, 3 * k) + 1, range(len(scores)), key=scores.__getitem__)
-        qv = self.full[i]
-        exact = [(sum(map(mul, qv, self.full[j])), j) for j in cand if j != i]
-        top = heapq.nlargest(k, exact)
-        self._neighbor_cache[key] = top
-        return top
+    @staticmethod
+    def _normalize(matrix):
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        return np.divide(matrix, norms, out=np.zeros_like(matrix), where=norms > 0)
 
-    def find_similar_images(self, query_uuid: str, k: int = 10) -> Gallery:
-        if not self._ready:
-            self.preprocess()
-        gallery = Gallery()
-        i = self.index.get(str(query_uuid))
-        if i is None:
-            return gallery
-        gallery.images = [self.uuids[j] for _, j in self._neighbors(i, k)]
-        return gallery
-
-    def _stem_map(self):
-        if self._stems is None:
-            self._stems = {}
-            data = getattr(self.image_data, "data", None) or {}
-            for u in list(data.keys()):
+    def _build_aliases(self):
+        stems = {}
+        for key in self.uuids:
+            stems.setdefault(self._stem(key), []).append(key)
+        data = getattr(self.image_data, 'data', None)
+        if data is None and isinstance(self.image_data, dict):
+            data = self.image_data
+        if not hasattr(data, 'keys'):
+            return
+        for uid in data.keys():
+            key = str(uid)
+            if key not in self.index:
                 try:
-                    f = self.image_data.get_filename(u)
-                    if f:
-                        self._stems[os.path.splitext(os.path.basename(str(f)))[0]] = u
-                except Exception:
-                    pass
-        return self._stems
-
-    def _prompt(self, uuid):
-        if uuid in self._prompt_cache:
-            return self._prompt_cache[uuid]
-        p = ""
-        if self.image_data is not None:
-            for key in (uuid, self._stem_map().get(uuid)):
-                if key is None:
+                    filename = self.image_data.get_filename(uid)
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    filename = None
+                if not filename:
                     continue
-                try:
-                    r = self.image_data.get_prompt(key)
-                except Exception:
-                    r = None
-                if r:
-                    p = r if isinstance(r, str) else str(r)
-                    break
-        self._prompt_cache[uuid] = p
-        return p
+                matches = stems.get(self._stem(filename), [])
+                if len(matches) != 1:
+                    continue
+                key = matches[0]
+            self._aliases[str(uid)] = key
+            self._metadata_keys[key] = uid
 
-    def find_transition_prompts(self, uuid_1: str, uuid_2: str) -> list:
-        if not self._ready:
-            self.preprocess()
-        a = self.index.get(str(uuid_1))
-        b = self.index.get(str(uuid_2))
-        if a is None or b is None:
-            return []
-        if a == b:
-            return [self._prompt(self.uuids[a])]
-        if self.path_mode == "hops":
-            path = self._find_path(a, b)
-        else:
-            path = self._weighted_path(a, b, self.path_mode == "angle")
-        return [self._prompt(self.uuids[i]) for i in path]
+    def _resolve(self, uid):
+        uid = str(uid)
+        if uid in self.index:
+            return self.index[uid]
+        key = self._aliases.get(uid)
+        return self.index.get(key)
 
-    def _exact_neighbors(self, i, k):
-        """Els k veins mes semblants, calculant la similitud amb totes les imatges."""
-        qv = self.full[i]
-        sims = [(sum(map(mul, qv, v)), j) for j, v in enumerate(self.full) if j != i]
-        return heapq.nlargest(k, sims)
+    def _prompt(self, key):
+        if key not in self._prompt_cache:
+            prompt = ''
+            if self.image_data is not None:
+                for uid in (self._metadata_keys.get(key), key):
+                    if uid is None:
+                        continue
+                    try:
+                        prompt = self.image_data.get_prompt(uid)
+                    except (AttributeError, KeyError, TypeError, ValueError):
+                        prompt = ''
+                    if prompt:
+                        break
+            self._prompt_cache[key] = str(prompt or self._json_prompts.get(key, ''))
+        return self._prompt_cache[key]
 
-    def _find_path(self, a, b):
-        near_a = self._exact_neighbors(a, self.graph_k)
-        near_b = self._exact_neighbors(b, self.graph_k)
-        sim_a = {j: s for s, j in near_a}
-        sim_b = {j: s for s, j in near_b}
+    def _tokens(self, prompt):
+        return frozenset(w for w in re.findall(r'[^\W_]+', prompt.lower())
+                         if len(w) > 2 and w not in self.STOP_WORDS and not w.isdigit())
 
-        if b in sim_a or a in sim_b:
-            return [a, b]
-
-        common = [j for j in sim_a if j in sim_b]
-        if common:
-            best = max(common, key=lambda j: sim_a[j] + sim_b[j])
-            return [a, best, b]
-
-        return self._dijkstra(a, b, sim_b)
-
-    def _dijkstra(self, a, b, sim_b):
-        dist = {a: 0.0}
-        parent = {a: None}
-        heap = [(0.0, a)]
-        done = set()
-        closest = a
-        closest_sim = -2.0
-        expansions = 0
-
-        while heap and expansions < MAX_EXPANSIONS:
-            _, u = heapq.heappop(heap)
-            if u in done:
-                continue
-            if u == b:
-                break
-            done.add(u)
-            expansions += 1
-            d = dist[u]
-
-            s = sim_b.get(u)
-            if s is not None and d + 1 - s < dist.get(b, float("inf")):
-                dist[b] = d + 1 - s
-                parent[b] = u
-                heapq.heappush(heap, (dist[b], b))
-
-            for s, v in self._neighbors(u, self.graph_k):
-                nd = d + 1 - s
-                if nd < dist.get(v, float("inf")):
-                    dist[v] = nd
-                    parent[v] = u
-                    to_b = sum(map(mul, self.full[v], self.full[b]))
-                    if to_b > closest_sim:
-                        closest, closest_sim = v, to_b
-                    heapq.heappush(heap, (nd + GUIDE * (1 - to_b), v))
-
-        end = b if b in parent else closest
-        path = []
-        while end is not None:
-            path.append(end)
-            end = parent[end]
-        path.reverse()
-        if path[-1] != b:
-            path.append(b)
-        return path
-
-    def _weighted_path(self, a, b, angle=False):
-        """Cami de cost minim: cada aresta costa 1 - similitud (o l'angle)."""
-        def cost(s):
-            return math.acos(max(-1.0, min(1.0, s))) if angle else 1.0 - s
-
-        into_b = {j: s for s, j in self._exact_neighbors(b, self.graph_k)}
-        dist = {a: 0.0}
-        parent = {a: None}
-        heap = [(0.0, a)]
-        done = set()
-        closest, closest_sim = a, -2.0
-        expansions = 0
-        self.capped = False
-
-        while heap:
-            d, u = heapq.heappop(heap)
-            if u in done:
-                continue
-            if u == b:
-                break
-            if expansions >= self.weighted_cap:
-                self.capped = True
-                break
-            done.add(u)
-            expansions += 1
-
-            s = into_b.get(u)
-            if s is not None and d + cost(s) < dist.get(b, float("inf")):
-                dist[b] = d + cost(s)
-                parent[b] = u
-                heapq.heappush(heap, (dist[b], b))
-
-            if u == a:
-                near = self._exact_neighbors(a, self.graph_k)
-            else:
-                near = self._neighbors(u, self.graph_k)
-            for s, v in near:
-                nd = d + cost(s)
-                if nd < dist.get(v, float("inf")):
-                    dist[v] = nd
-                    parent[v] = u
-                    heapq.heappush(heap, (nd, v))
-                    to_b = sum(map(mul, self.full[v], self.full[b]))
-                    if to_b > closest_sim:
-                        closest, closest_sim = v, to_b
-
-        end = b if b in parent else closest
-        path = []
-        while end is not None:
-            path.append(end)
-            end = parent[end]
-        path.reverse()
-        if path[-1] != b:
-            path.append(b)
-        return path
+    def preprocess(self):
+        self.uuids = list(self.vectors)
+        self.index = {key: i for i, key in enumerate(self.uuids)}
+        self._aliases.clear()
+        self._metadata_keys.clear()
+        self._prompt_cache.clear()
+        self._transition_cache.clear()
+        self._build_aliases()
+        n = len(self.uuids)
+        self.dim = len(self.vectors[self.uuids[0]]) if n else 0
+        self.full = self._normalize(np.asarray([
