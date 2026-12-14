@@ -16,6 +16,7 @@ class Gallery:
 
 
 class RecommenderSystem:
+    # Nombre de veïns que es guarden per imatge i mida dels blocs.
     CACHE_K = 100
     BLOCK = 128
     CANDIDATES = 48
@@ -62,6 +63,7 @@ class RecommenderSystem:
         return np.divide(matrix, norms, out=np.zeros_like(matrix), where=norms > 0)
 
     def _build_aliases(self):
+        # Conservem les claus del JSON i admetem també UUIDs de les metadades.
         stems = {}
         for key in self.uuids:
             stems.setdefault(self._stem(key), []).append(key)
@@ -92,35 +94,3 @@ class RecommenderSystem:
             return self.index[uid]
         key = self._aliases.get(uid)
         return self.index.get(key)
-
-    def _prompt(self, key):
-        if key not in self._prompt_cache:
-            prompt = ''
-            if self.image_data is not None:
-                for uid in (self._metadata_keys.get(key), key):
-                    if uid is None:
-                        continue
-                    try:
-                        prompt = self.image_data.get_prompt(uid)
-                    except (AttributeError, KeyError, TypeError, ValueError):
-                        prompt = ''
-                    if prompt:
-                        break
-            self._prompt_cache[key] = str(prompt or self._json_prompts.get(key, ''))
-        return self._prompt_cache[key]
-
-    def _tokens(self, prompt):
-        return frozenset(w for w in re.findall(r'[^\W_]+', prompt.lower())
-                         if len(w) > 2 and w not in self.STOP_WORDS and not w.isdigit())
-
-    def preprocess(self):
-        self.uuids = list(self.vectors)
-        self.index = {key: i for i, key in enumerate(self.uuids)}
-        self._aliases.clear()
-        self._metadata_keys.clear()
-        self._prompt_cache.clear()
-        self._transition_cache.clear()
-        self._build_aliases()
-        n = len(self.uuids)
-        self.dim = len(self.vectors[self.uuids[0]]) if n else 0
-        self.full = self._normalize(np.asarray([
